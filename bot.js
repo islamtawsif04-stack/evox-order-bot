@@ -1,135 +1,183 @@
-const admin = require('firebase-admin');
-const { chromium } = require('playwright');
+const admin = require("firebase-admin");
+const { chromium } = require("playwright");
 
-// Firebase Admin Initialize (GitHub Secrets থেকে আসবে)
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
-  databaseURL: process.env.FIREBASE_DB_URL
+  databaseURL: process.env.FIREBASE_DB_URL,
 });
+
 const db = admin.database();
 
-function normalizeTrx(trx) {
-  return String(trx || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+// ==========================================
+// 1. সাপ্লায়ার পেজের CSS Selector
+// ==========================================
+const SELECTORS = {
+  // লগইন পেজ
+  loginEmail: 'input[type="email"], input[name="email"]',
+  loginPassword: 'input[type="password"], input[name="password"]',
+  loginButton: 'button[type="submit"]',
+
+  // অর্ডার পেজ: https://topuppapa.com/topup/1/null
+  uidInput: 'input[placeholder="এখানে গেমের আইডি কোড দিন"]',
+  walletOption: 'img[alt="Wallet Pay"]',
+
+  // আসল অর্ডার বাটন (ব্যালেন্স থাকলে Buy Now / Order Now—প্রয়োজনে Inspect করে ঠিক করো)
+  orderButton: 'button:has-text("Buy Now"), button:has-text("Order Now")',
+};
+
+// তোমার সাইটের প্যাকের নাম ও সাপ্লায়ার পেজের লেখার মধ্যে ভিন্নতা থাকলে এখানে মিলিয়ে দেবে
+const PACK_NAME_MAP = {
+  // উদাহরণ: "115 ডায়মন্ড": "115 Diamond",
+};
+
+function resolvePackLabel(orderData) {
+  const rawPack =
+    orderData.packName ||
+    orderData.packageName ||
+    orderData.pack ||
+    orderData.item ||
+    "";
+  const cleaned = String(rawPack).trim();
+  return PACK_NAME_MAP[cleaned] || cleaned;
 }
 
-// বিকাশ/নগদ SMS থেকে Amount ও TrxID বের করার ফাংশন
-function parsePaymentSms(text) {
-  const msg = String(text || '');
-  const trxMatch = msg.match(/TrxID\s*[:\-]?\s*([A-Z0-9]+)/i);
-  const amountMatch = msg.match(/(?:Tk|BDT|৳)\s*([\d,]+\.?\d*)/i);
-  if (!trxMatch || !amountMatch) return null;
-  return {
-    trx: normalizeTrx(trxMatch[1]),
-    amount: parseFloat(amountMatch[1].replace(/,/g, ''))
-  };
+async function writeLog(message, type = "info") {
+  const logRef = db.ref("bot_logs").push();
+  await logRef.set({
+    message,
+    type,
+    timestamp: Date.now(),
+  });
+  console.log(`[${type.toUpperCase()}] ${message}`);
 }
 
-// ধাপ ১: ফোনের incomingSms পড়ে Add Money ও Manual Orders অটো-ভেরিফাই করা
-async function matchSmsPayments() {
-  const smsSnap = await db.ref('incomingSms').once('value');
-  const smsMap = smsSnap.val() || {};
-
-  // Parse unused SMS
-  const unusedSms = [];
-  for (const [smsId, sms] of Object.entries(smsMap)) {
-    if (sms.used) continue;
-    const parsed = parsePaymentSms(sms.message || sms.body || '');
-    if (parsed) unusedSms.push({ smsId, ...parsed });
+async function selectPackageOnPage(page, packLabel) {
+  if (!packLabel) {
+    throw new Error("অর্ডারে কোনো প্যাকের নাম পাওয়া যায়নি।");
   }
 
-  if (unusedSms.length === 0) return;
+  // প্যাকের লেখা (যেমন "115 Diamond" বা "Weekly") দিয়ে কার্ড/বক্স খুঁজে ক্লিক করা
+  const target = page
+    .locator("div, button, label")
+    .filter({ hasText: packLabel })
+    .last();
 
-  // Match Add Money Requests
-  const addSnap = await db.ref('addMoneyRequests').once('value');
-  const addReqs = addSnap.val() || {};
-  for (const [reqId, req] of Object.entries(addReqs)) {
-    if (req.status !== 'Pending') continue;
-    const reqTrx = normalizeTrx(req.trx);
-    const match = unusedSms.find(s => s.trx === reqTrx && s.amount >= Number(req.amount));
-    if (match) {
-      await db.ref(`users/${req.userId}/balance`).transaction(cur => Number(cur || 0) + Number(req.amount));
-      await db.ref(`addMoneyRequests/${reqId}`).update({ status: 'Approved', autoVerified: true });
-      await db.ref(`incomingSms/${match.smsId}/used`).set(true);
-      match.trx = '__USED__';
-      console.log(`Auto-approved Add Money: ${reqId} (৳${req.amount})`);
+  await target.waitFor({ state: "visible", timeout: 10000 });
+  await target.click();
+}
+
+async function processOrder(orderId, orderData) {
+  const orderRef = db.ref(`orders/${orderId}`);
+
+  // ডাবল অর্ডার ঠেকাতে Transaction দিয়ে 'Processing' লক বসানো
+  const lockResult = await orderRef.child("status").transaction((currentStatus) => {
+    if (currentStatus === "approved") {
+      return "processing";
     }
-  }
+    return;
+  });
 
-  // Match Manual Game Orders
-  const ordSnap = await db.ref('orders').once('value');
-  const orders = ordSnap.val() || {};
-  for (const [ordId, ord] of Object.entries(orders)) {
-    if (ord.status !== 'Pending' || ord.paymentVerified) continue;
-    const ordTrx = normalizeTrx(ord.trx);
-    const match = unusedSms.find(s => s.trx === ordTrx && s.amount >= Number(ord.price));
-    if (match) {
-      await db.ref(`orders/${ordId}`).update({ paymentVerified: true });
-      await db.ref(`incomingSms/${match.smsId}/used`).set(true);
-      match.trx = '__USED__';
-      console.log(`Auto-verified Order Payment: ${ordId}`);
-    }
-  }
-}
-
-// ধাপ ২: সাপ্লায়ার ওয়েবসাইটে Playwright দিয়ে ভেরিফায়েড অর্ডার প্লেস করা
-async function processVerifiedOrders() {
-  const ordSnap = await db.ref('orders').once('value');
-  const orders = ordSnap.val() || {};
-
-  const readyOrders = Object.entries(orders).filter(
-    ([_, o]) => o.status === 'Pending' && o.paymentVerified === true && o.botStatus !== 'Processing' && o.botStatus !== 'Done'
-  );
-
-  if (readyOrders.length === 0) {
-    console.log('No ready orders to process.');
+  if (!lockResult.committed) {
     return;
   }
 
-  const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage();
+  const uid = String(orderData.uid || orderData.playerId || "").trim();
+  const packLabel = resolvePackLabel(orderData);
 
+  await writeLog(
+    `অর্ডার #${orderId} প্রসেসিং শুরু হয়েছে (UID: ${uid || "N/A"}, প্যাক: ${packLabel || "N/A"})`
+  );
+
+  let browser;
   try {
-    // সাপ্লায়ার সাইটে লগইন
-    await page.goto(process.env.SUPPLIER_LOGIN_URL, { waitUntil: 'networkidle' });
-    await page.fill('input[type="email"], input[name="email"]', process.env.SUPPLIER_EMAIL);
-    await page.fill('input[type="password"], input[name="password"]', process.env.SUPPLIER_PASSWORD);
-    await page.click('button[type="submit"]');
-    await page.waitForLoadState('networkidle');
+    browser = await chromium.launch({ headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
 
-    for (const [ordId, order] of readyOrders) {
-      // লক করা যাতে একই অর্ডার ২ বার না হয়
-      await db.ref(`orders/${ordId}/botStatus`).set('Processing');
+    await page.goto(process.env.SUPPLIER_ORDER_URL, { waitUntil: "networkidle" });
 
-      try {
-        await page.goto(process.env.SUPPLIER_ORDER_URL, { waitUntil: 'networkidle' });
-        // এখানে সাপ্লায়ার সাইটের আসল selector বসাতে হবে:
-        await page.fill('#player-id', String(order.pid));
-        // await page.click(`text=${order.item}`); // প্যাকেজ সিলেক্ট
-        // await page.click('#wallet-pay-btn');    // ওয়ালেট দিয়ে পেমেন্ট কনফার্ম
-        // await page.waitForLoadState('networkidle');
-
-        await db.ref(`orders/${ordId}`).update({
-          status: 'Approved',
-          botStatus: 'Done',
-          completedAt: Date.now()
-        });
-        console.log(`Order completed: ${ordId} (UID: ${order.pid})`);
-      } catch (err) {
-        console.error(`Failed order ${ordId}:`, err.message);
-        await db.ref(`orders/${ordId}/botStatus`).set('Failed');
-      }
+    // প্রয়োজন হলে লগইন করা
+    if (
+      page.url().includes("/login") &&
+      process.env.SUPPLIER_EMAIL &&
+      process.env.SUPPLIER_PASSWORD
+    ) {
+      await page.fill(SELECTORS.loginEmail, process.env.SUPPLIER_EMAIL);
+      await page.fill(SELECTORS.loginPassword, process.env.SUPPLIER_PASSWORD);
+      await page.click(SELECTORS.loginButton);
+      await page.waitForLoadState("networkidle");
+      await page.goto(process.env.SUPPLIER_ORDER_URL, { waitUntil: "networkidle" });
     }
+
+    // 1. প্যাক সিলেক্ট করা
+    await selectPackageOnPage(page, packLabel);
+    await page.waitForTimeout(400);
+
+    // 2. প্লেয়ার UID বসানো
+    if (!uid) {
+      throw new Error("অর্ডারে Player UID পাওয়া যায়নি।");
+    }
+    await page.fill(SELECTORS.uidInput, uid);
+
+    // 3. Wallet Pay নিশ্চিত করা (যদি ক্লিকযোগ্য থাকে)
+    const walletLocator = page.locator(SELECTORS.walletOption).first();
+    if (await walletLocator.isVisible().catch(() => false)) {
+      await walletLocator.click().catch(() => {});
+    }
+
+    // 4. অর্ডার বাটনে ক্লিক করা
+    await page.click(SELECTORS.orderButton);
+    await page.waitForTimeout(3000);
+
+    await orderRef.update({
+      status: "completed",
+      processedAt: Date.now(),
+    });
+
+    await writeLog(`অর্ডার #${orderId} সফলভাবে সম্পন্ন হয়েছে!`, "success");
+  } catch (err) {
+    await orderRef.update({
+      status: "approved",
+      lastError: err.message,
+    });
+    await writeLog(`অর্ডার #${orderId} এ এরর হয়েছে: ${err.message}`, "error");
   } finally {
-    await browser.close();
+    if (browser) {
+      await browser.close();
+    }
   }
 }
 
-(async () => {
-  await matchSmsPayments();
-  await processVerifiedOrders();
-  process.exit(0);
-})().catch(err => {
-  console.error(err);
-  process.exit(1);
-});
+async function runBot() {
+  try {
+    const botEnabledSnap = await db.ref("bot_settings/enabled").once("value");
+    const isBotEnabled = botEnabledSnap.val() === true;
+
+    if (!isBotEnabled) {
+      console.log("AI Bot বর্তমানে OFF আছে।");
+      return;
+    }
+
+    const ordersSnap = await db
+      .ref("orders")
+      .orderByChild("status")
+      .equalTo("approved")
+      .once("value");
+    const orders = ordersSnap.val();
+
+    if (!orders) {
+      console.log("প্রসেস করার মতো কোনো Approved অর্ডার নেই।");
+      return;
+    }
+
+    for (const [orderId, orderData] of Object.entries(orders)) {
+      await processOrder(orderId, orderData);
+    }
+  } catch (err) {
+    await writeLog(`বট রান করতে সমস্যা হয়েছে: ${err.message}`, "error");
+  }
+}
+
+runBot();
