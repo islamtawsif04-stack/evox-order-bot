@@ -36,8 +36,12 @@ const SELECTORS = {
 };
 
 const PACK_NAME_MAP = {
-  // উদাহরণ: "115 ডায়মন্ড": "115 Diamond",
+  // উদাহরণ: "25 Diamond": "25 Diamond",
 };
+
+function isApprovedStatus(status) {
+  return String(status || "").trim().toLowerCase() === "approved";
+}
 
 function resolvePackLabel(orderData) {
   const rawPack =
@@ -45,6 +49,7 @@ function resolvePackLabel(orderData) {
     orderData.packageName ||
     orderData.pack ||
     orderData.item ||
+    orderData.productName ||
     "";
   return PACK_NAME_MAP[String(rawPack).trim()] || String(rawPack).trim();
 }
@@ -81,7 +86,7 @@ async function processOrder(orderId, orderData) {
   const orderRef = db.ref(`orders/${orderId}`);
 
   const lockResult = await orderRef.child("status").transaction((currentStatus) => {
-    if (currentStatus === "approved") {
+    if (isApprovedStatus(currentStatus)) {
       return "processing";
     }
     return;
@@ -91,7 +96,9 @@ async function processOrder(orderId, orderData) {
     return;
   }
 
-  const uid = String(orderData.uid || orderData.playerId || "").trim();
+  const uid = String(
+    orderData.uid || orderData.playerId || orderData.gameId || ""
+  ).trim();
   const packLabel = resolvePackLabel(orderData);
 
   await writeLog(
@@ -148,7 +155,7 @@ async function processOrder(orderId, orderData) {
     await writeLog(`অর্ডার #${orderId} সফলভাবে সম্পন্ন হয়েছে!`, "success");
   } catch (err) {
     await orderRef.update({
-      status: "approved",
+      status: "Approved",
       lastError: err.message,
     });
     await writeLog(`অর্ডার #${orderId} এ এরর হয়েছে: ${err.message}`, "error");
@@ -179,7 +186,7 @@ async function runBot() {
   }
 
   const entries = Object.entries(orders).filter(
-    ([, data]) => data && data.status === "approved"
+    ([, data]) => data && isApprovedStatus(data.status)
   );
 
   if (entries.length === 0) {
