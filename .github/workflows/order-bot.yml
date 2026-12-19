@@ -1,13 +1,12 @@
 name: EVO X Auto Order Bot
 
 on:
-  schedule:
-    - cron: '*/5 * * * *' # প্রতি ৫ মিনিট পরপর চলবে
   workflow_dispatch: # ম্যানুয়ালি টেস্ট করার জন্য বাটন
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -18,16 +17,18 @@ jobs:
           node-version: '20'
 
       - name: Install dependencies
-        run: |
-          npm install
-          npx playwright install chromium
+        run: npm install
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
 
       - name: Run Auto-Order Bot
         env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           SUPPLIER_LOGIN_URL: ${{ secrets.SUPPLIER_LOGIN_URL }}
           SUPPLIER_ORDER_URL: ${{ secrets.SUPPLIER_ORDER_URL }}
           SUPPLIER_EMAIL: ${{ secrets.SUPPLIER_EMAIL }}
           SUPPLIER_PASSWORD: ${{ secrets.SUPPLIER_PASSWORD }}
         run: node bot.js
+
